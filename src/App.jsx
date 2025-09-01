@@ -601,15 +601,7 @@ const WasteScannerApp = () => {
                 />
                 <Search className="absolute left-4 top-4 w-6 h-6 text-gray-400" />
               </div>
-            </div>
-
-            
-
-         
-           
-
-
-            
+            </div>        
             <div className="flex items-center space-x-4  ">
             <button
                 onClick={handleRedeem}
@@ -849,7 +841,7 @@ const WasteScannerApp = () => {
                 className="bg-green-500 hover:bg-green-600 text-white px-8 py-4 rounded-xl font-semibold text-lg transition-colors shadow-lg cursor-pointer"
               >
                 <Camera className="w-6 h-6 inline mr-2" />
-                Scan New Waste Item
+                  New Waste Item
               </button>
             </div>
           </div>
