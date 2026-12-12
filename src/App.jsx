@@ -12,12 +12,17 @@ import {
   GithubAuthProvider,
   OAuthProvider,
 } from 'firebase/auth';
-import { Camera, Upload, MapPin, Trophy, Leaf, Recycle, Award, User, LogIn, LogOut, Trash2, Star, Medal, Crown, Search } from 'lucide-react';
+import { Camera, Upload, MapPin, Trophy, Leaf, Recycle, Award, User, LogIn, LogOut, Trash2, Star, Medal, Crown, Search, Brain, GamepadIcon, Users } from 'lucide-react';
 import WasteSegregationChatbot from './Chatbot3';
 import ContactForm from './Contact';
 import WasteStatisticsDashboard from './About';
 import SmartWasteSystem from './Coming';
 import SmartWasteIssuesDashboard from './Current';
+import WasteDescriptionCard from './components/WasteDescriptionCard';
+import VisionAPIDemo from './components/VisionAPIDemo';
+import RecyclingGames from './components/RecyclingGames';
+import ReferFriend from './components/ReferFriend';
+import { classifyWasteWithAzureVision } from './services/azureVisionService';
 
  
 const provider = new GoogleAuthProvider();
@@ -94,17 +99,97 @@ const WasteScannerApp = () => {
   const [aiReady, setAiReady] = useState(false);
   const [redeemSuccess, setRedeemSuccess] = useState(null); // { title, points }
   const [redeemedItems, setRedeemedItems] = useState([]); // [{id,title,points,img,ts}]
+  const [showWasteDescription, setShowWasteDescription] = useState(false);
+  const [useGoogleVision, setUseGoogleVision] = useState(true);
+  const [referralCode, setReferralCode] = useState(''); // For tracking used referral codes
+  const [notifications, setNotifications] = useState([]); // For showing referral notifications
   
   const fileInputRef = useRef(null);
   const videoRef = useRef(null);
   const [cameraError, setCameraError] = useState(null);
 
-  // Auto-hide Approved banner after 10 seconds
+  // Check for referral code in URL when component mounts
   useEffect(() => {
-    if (!redeemSuccess) return;
-    const t = setTimeout(() => setRedeemSuccess(null), 3000);
-    return () => clearTimeout(t);
-  }, [redeemSuccess]);
+    const urlParams = new URLSearchParams(window.location.search);
+    const refCode = urlParams.get('ref');
+    if (refCode) {
+      setReferralCode(refCode);
+      // Store in localStorage so it persists during signup process
+      localStorage.setItem('pending_referral_code', refCode);
+    }
+  }, []);
+
+  // Handle referral bonus when new user completes first scan
+  const awardReferralBonus = (newUserEmail, isFirstScan = false) => {
+    const pendingCode = localStorage.getItem('pending_referral_code');
+    if (!pendingCode) return;
+
+    // Find the referrer by their referral code
+    const allUsers = JSON.parse(localStorage.getItem('all_registered_users') || '[]');
+    const referrer = allUsers.find(u => {
+      const userCode = localStorage.getItem(`referral_code_${u.email}`);
+      return userCode === pendingCode;
+    });
+
+    if (referrer) {
+      // Award bonus to referrer
+      const referrerStats = loadUserStats(referrer.email);
+      const bonusPoints = isFirstScan ? 50 : 25; // 50 for first scan, 25 for signup
+      const newReferrerStats = {
+        ...referrerStats,
+        points: referrerStats.points + bonusPoints
+      };
+      saveUserStats(referrer.email, newReferrerStats);
+
+      // Update referrer's referral statistics
+      const referralStatsKey = `referral_stats_${referrer.email}`;
+      const currentReferralStats = JSON.parse(localStorage.getItem(referralStatsKey) || 
+        '{"totalReferred": 0, "pendingRewards": 0, "earnedPoints": 0, "referredFriends": []}');
+      
+      const newReferralStats = {
+        ...currentReferralStats,
+        totalReferred: isFirstScan ? currentReferralStats.totalReferred : currentReferralStats.totalReferred + 1,
+        earnedPoints: currentReferralStats.earnedPoints + bonusPoints,
+        referredFriends: isFirstScan ? currentReferralStats.referredFriends : [
+          ...currentReferralStats.referredFriends,
+          {
+            name: newUserEmail.split('@')[0],
+            joinDate: new Date().toLocaleDateString(),
+            pointsEarned: 25,
+            scans: 0
+          }
+        ]
+      };
+      localStorage.setItem(referralStatsKey, JSON.stringify(newReferralStats));
+
+      // Award bonus to new user (only on signup)
+      if (!isFirstScan) {
+        const newUserStats = loadUserStats(newUserEmail);
+        const bonusUserStats = {
+          ...newUserStats,
+          points: newUserStats.points + 25 // Welcome bonus for using referral code
+        };
+        saveUserStats(newUserEmail, bonusUserStats);
+        showNotification(`🎉 Welcome bonus: +25 points for using referral code!`);
+      } else {
+        showNotification(`🎁 First scan bonus: +50 points awarded to your referrer!`);
+      }
+
+      // Clear pending referral code
+      if (isFirstScan) {
+        localStorage.removeItem('pending_referral_code');
+      }
+    }
+  };
+
+  // Register user in global user list (for referral tracking)
+  const registerUser = (email) => {
+    const allUsers = JSON.parse(localStorage.getItem('all_registered_users') || '[]');
+    if (!allUsers.find(u => u.email === email)) {
+      allUsers.push({ email, registeredAt: Date.now() });
+      localStorage.setItem('all_registered_users', JSON.stringify(allUsers));
+    }
+  };
 
   // --- Persistence helpers (per email) ---
   const getUserKey = (email) => `eco_scan_stats::${email || ''}`;
@@ -154,6 +239,22 @@ const WasteScannerApp = () => {
     });
     return () => unsubscribe();
   }, []);
+
+  // Auto-hide notifications after 5 seconds
+  useEffect(() => {
+    if (notifications.length > 0) {
+      const timer = setTimeout(() => {
+        setNotifications(prev => prev.slice(1));
+      }, 5000);
+      return () => clearTimeout(timer);
+    }
+  }, [notifications]);
+
+  // Show notification
+  const showNotification = (message, type = 'success') => {
+    const id = Date.now();
+    setNotifications(prev => [...prev, { id, message, type }]);
+  };
 
   // Optionally load an on-device TensorFlow.js model (if dependencies are installed and a model URL is provided)
   useEffect(() => {
@@ -274,9 +375,22 @@ const WasteScannerApp = () => {
   };
 
   const classifyWithAI = async (fileOrCanvas) => {
-    const mock = await mockAIClassification(fileOrCanvas);
-    const interp = interpretLabel(mock.type);
-    return { ...mock, isWaste: true, solution: interp.solution || '' };
+    if (useGoogleVision) {
+      try {
+        const result = await classifyWasteWithAzureVision(fileOrCanvas);
+        return result;
+      } catch (error) {
+        console.error('Azure Vision API failed, falling back to mock:', error);
+        // Fallback to mock classification
+        const mock = await mockAIClassification(fileOrCanvas);
+        const interp = interpretLabel(mock.type);
+        return { ...mock, isWaste: true, solution: interp.solution || '' };
+      }
+    } else {
+      const mock = await mockAIClassification(fileOrCanvas);
+      const interp = interpretLabel(mock.type);
+      return { ...mock, isWaste: true, solution: interp.solution || '' };
+    }
   };
 
   // Auto-detect location when user switches to Map view
@@ -349,6 +463,11 @@ const WasteScannerApp = () => {
           await updateProfile(result.user, { displayName: loginForm.name });
         }
         const fbUser = result.user;
+        
+        // Register new user and handle referral bonus
+        registerUser(fbUser.email);
+        awardReferralBonus(fbUser.email, false); // false = signup bonus
+        
         setUser({ uid: fbUser.uid, email: fbUser.email, displayName: loginForm.name || 'You' });
         const persisted = loadUserStats(fbUser.email);
         setUserStats(persisted);
@@ -367,6 +486,14 @@ const WasteScannerApp = () => {
     try {
       const result = await signInWithPopup(auth, googleProvider);
       const fbUser = result.user;
+      
+      // Check if this is a new user and handle referral
+      const isNewUser = result._tokenResponse?.isNewUser;
+      if (isNewUser) {
+        registerUser(fbUser.email);
+        awardReferralBonus(fbUser.email, false);
+      }
+      
       setUser({ uid: fbUser.uid, email: fbUser.email, displayName: fbUser.displayName || 'You' });
       setCurrentView('home');
       setShowLoginModal(false);
@@ -380,6 +507,14 @@ const WasteScannerApp = () => {
     try {
       const result = await signInWithPopup(auth, githubProvider);
       const fbUser = result.user;
+      
+      // Check if this is a new user and handle referral
+      const isNewUser = result._tokenResponse?.isNewUser;
+      if (isNewUser) {
+        registerUser(fbUser.email);
+        awardReferralBonus(fbUser.email, false);
+      }
+      
       setUser({ uid: fbUser.uid, email: fbUser.email, displayName: fbUser.displayName || 'You' });
       setCurrentView('home');
       setShowLoginModal(false);
@@ -393,6 +528,14 @@ const WasteScannerApp = () => {
     try {
       const result = await signInWithPopup(auth, appleProvider);
       const fbUser = result.user;
+      
+      // Check if this is a new user and handle referral
+      const isNewUser = result._tokenResponse?.isNewUser;
+      if (isNewUser) {
+        registerUser(fbUser.email);
+        awardReferralBonus(fbUser.email, false);
+      }
+      
       setUser({ uid: fbUser.uid, email: fbUser.email, displayName: fbUser.displayName || 'You' });
       setCurrentView('home');
       setShowLoginModal(false);
@@ -424,7 +567,8 @@ const WasteScannerApp = () => {
       try {
         const result = await classifyWithAI(file);
         if (result?.isWaste) {
-        setScanResult(result);
+          setScanResult(result);
+          setShowWasteDescription(true);
         } else {
           setScanResult(null);
         }
@@ -432,15 +576,21 @@ const WasteScannerApp = () => {
         // Only award points if recognized as waste
         if (result?.isWaste) {
           const newPoints = userStats.points + (result.points || 0);
-        const newScans = userStats.scans + 1;
-        const newBadges = checkForNewBadges(newScans);
+          const newScans = userStats.scans + 1;
+          const newBadges = checkForNewBadges(newScans);
           const updatedBadges = [...userStats.badges, ...newBadges];
+          
+          // Check if this is user's first scan and award referral bonus
+          if (userStats.scans === 0) {
+            awardReferralBonus(user.email, true); // true = first scan bonus
+          }
+          
           setUserStats({ points: newPoints, scans: newScans, badges: updatedBadges });
           if (user?.email) saveUserStats(user.email, { points: newPoints, scans: newScans, badges: updatedBadges });
           setLeaderboard(prev => prev.map(u => u.name === 'You' ? { ...u, points: newPoints, scans: newScans, badges: updatedBadges } : u).sort((a, b) => b.points - a.points));
-        if (newBadges.length > 0) {
+          if (newBadges.length > 0) {
             setTimeout(() => { alert(`🎉 New badge earned: ${newBadges.join(', ')}!`); }, 2000);
-        }
+          }
         }
  
       } catch (error) {
@@ -524,11 +674,12 @@ const WasteScannerApp = () => {
       setTimeout(async () => {
         const result = await classifyWithAI(canvas);
         if (result?.isWaste) {
-        setScanResult(result);
+          setScanResult(result);
+          setShowWasteDescription(true);
         } else {
           setScanResult(null);
         }
- 
+
         setIsScanning(false);
         
       }, 1500);
@@ -645,6 +796,9 @@ const WasteScannerApp = () => {
             {[
               'home',
               'scan',
+              'vision-demo',
+              'games',
+              'refer',
               'leaderboard',
               'map',
               'redeemed',
@@ -672,6 +826,24 @@ const WasteScannerApp = () => {
                   <>
                     <Camera className="w-5 h-5 inline mr-2" />
                     Scan Waste
+                  </>
+                )}
+                {view === 'vision-demo' && (
+                  <>
+                    <Brain className="w-5 h-5 inline mr-2" />
+                    Vision Demo
+                  </>
+                )}
+                {view === 'games' && (
+                  <>
+                    <GamepadIcon className="w-5 h-5 inline mr-2" />
+                    Games
+                  </>
+                )}
+                {view === 'refer' && (
+                  <>
+                    <Users className="w-5 h-5 inline mr-2" />
+                    Refer Friends
                   </>
                 )}
                 {view === 'leaderboard' && (
@@ -838,13 +1010,115 @@ const WasteScannerApp = () => {
             <div className="text-center">
               <button
                 onClick={() => setCurrentView('scan')}
-                className="bg-green-500 hover:bg-green-600 text-white px-8 py-4 rounded-xl font-semibold text-lg transition-colors shadow-lg cursor-pointer"
+                className="bg-green-500 hover:bg-green-600 text-white px-8 py-4 rounded-xl font-semibold text-lg transition-colors shadow-lg cursor-pointer mr-4"
               >
                 <Camera className="w-6 h-6 inline mr-2" />
-                  New Waste Item
+                Scan New Item
+              </button>
+              <button
+                onClick={() => setCurrentView('games')}
+                className="bg-purple-500 hover:bg-purple-600 text-white px-8 py-4 rounded-xl font-semibold text-lg transition-colors shadow-lg cursor-pointer mr-4"
+              >
+                <GamepadIcon className="w-6 h-6 inline mr-2" />
+                Play Games
+              </button>
+              <button
+                onClick={() => setCurrentView('refer')}
+                className="bg-blue-500 hover:bg-blue-600 text-white px-8 py-4 rounded-xl font-semibold text-lg transition-colors shadow-lg cursor-pointer"
+              >
+                <Users className="w-6 h-6 inline mr-2" />
+                Refer Friends
               </button>
             </div>
+
+            {/* Games Promotion Card */}
+            <div className="bg-gradient-to-r from-purple-500 to-pink-500 text-white rounded-xl shadow-lg p-6">
+              <div className="text-center">
+                <div className="text-4xl mb-3">🎮</div>
+                <h3 className="text-2xl font-bold mb-2">Learn Through Play!</h3>
+                <p className="text-purple-100 mb-4">
+                  Master recycling skills with fun games. Earn extra points and become an eco-expert!
+                </p>
+                <div className="grid grid-cols-3 gap-4 mb-4">
+                  <div className="bg-white bg-opacity-20 rounded-lg p-3">
+                    <div className="text-2xl mb-1">🗂️</div>
+                    <div className="text-sm font-medium">Sorting Challenge</div>
+                  </div>
+                  <div className="bg-white bg-opacity-20 rounded-lg p-3">
+                    <div className="text-2xl mb-1">🧠</div>
+                    <div className="text-sm font-medium">Knowledge Quiz</div>
+                  </div>
+                  <div className="bg-white bg-opacity-20 rounded-lg p-3">
+                    <div className="text-2xl mb-1">🧩</div>
+                    <div className="text-sm font-medium">Memory Match</div>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setCurrentView('games')}
+                  className="bg-white text-purple-600 hover:bg-gray-100 px-6 py-3 rounded-lg font-semibold transition-colors"
+                >
+                  Start Playing
+                </button>
+              </div>
+            </div>
+
+            {/* Refer Friends Promotion Card */}
+            <div className="bg-gradient-to-r from-blue-500 to-purple-500 text-white rounded-xl shadow-lg p-6">
+              <div className="text-center">
+                <div className="text-4xl mb-3">👥</div>
+                <h3 className="text-2xl font-bold mb-2">Invite Friends & Earn More!</h3>
+                <p className="text-blue-100 mb-4">
+                  Share your referral code and earn bonus points when friends join and start scanning!
+                </p>
+                <div className="grid grid-cols-3 gap-4 mb-4">
+                  <div className="bg-white bg-opacity-20 rounded-lg p-3">
+                    <div className="text-2xl mb-1">🎁</div>
+                    <div className="text-sm font-medium">+25 Points</div>
+                    <div className="text-xs text-blue-200">Friend Joins</div>
+                  </div>
+                  <div className="bg-white bg-opacity-20 rounded-lg p-3">
+                    <div className="text-2xl mb-1">🌟</div>
+                    <div className="text-sm font-medium">+50 Points</div>
+                    <div className="text-xs text-blue-200">First Scan</div>
+                  </div>
+                  <div className="bg-white bg-opacity-20 rounded-lg p-3">
+                    <div className="text-2xl mb-1">🏆</div>
+                    <div className="text-sm font-medium">+25 Points</div>
+                    <div className="text-xs text-blue-200">Milestones</div>
+                  </div>
+                </div>
+                <button
+                  onClick={() => setCurrentView('refer')}
+                  className="bg-white text-blue-600 hover:bg-gray-100 px-6 py-3 rounded-lg font-semibold transition-colors"
+                >
+                  Start Referring
+                </button>
+              </div>
+            </div>
           </div>
+        )}
+
+        {/* Vision Demo View */}
+        {currentView === 'vision-demo' && (
+          <VisionAPIDemo />
+        )}
+
+        {/* Games View */}
+        {currentView === 'games' && (
+          <RecyclingGames />
+        )}
+
+        {/* Refer Friend View */}
+        {currentView === 'refer' && (
+          <ReferFriend 
+            user={user} 
+            userStats={userStats} 
+            onUpdateStats={(newStats) => {
+              setUserStats(newStats);
+              if (user?.email) saveUserStats(user.email, newStats);
+              setLeaderboard(prev => prev.map(u => u.name === 'You' ? { ...u, ...newStats } : u).sort((a, b) => b.points - a.points));
+            }}
+          />
         )}
 
         {/* Scan View */}
@@ -855,6 +1129,30 @@ const WasteScannerApp = () => {
               
               {!showCamera && !isScanning && (
                 <div className="space-y-4">
+                  {/* Google Vision API Toggle */}
+                  <div className="bg-gray-50 rounded-lg p-4">
+                    <div className="flex items-center justify-between">
+                      <div>
+                        <h3 className="font-semibold text-gray-800">Enhanced AI Detection</h3>
+                        <p className="text-sm text-gray-600">Use Google Vision API for precise waste identification</p>
+                      </div>
+                      <label className="relative inline-flex items-center cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={useGoogleVision}
+                          onChange={(e) => setUseGoogleVision(e.target.checked)}
+                          className="sr-only peer"
+                        />
+                        <div className="w-11 h-6 bg-gray-200 peer-focus:outline-none peer-focus:ring-4 peer-focus:ring-green-300 rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-gray-300 after:border after:rounded-full after:h-5 after:w-5 after:transition-all peer-checked:bg-green-600"></div>
+                      </label>
+                    </div>
+                    {!useGoogleVision && (
+                      <p className="text-xs text-orange-600 mt-2">
+                        ⚠️ Basic mode: Less accurate but faster detection
+                      </p>
+                    )}
+                  </div>
+
                   <button
                     onClick={startCamera}
                     className="w-full bg-green-500 hover:bg-green-600 text-white p-4 rounded-xl font-bold transition-colors cursor-pointer"
@@ -938,29 +1236,73 @@ const WasteScannerApp = () => {
                   <div className={`inline-block px-4 py-2 rounded-full text-sm font-medium ${scanResult.color} bg-opacity-10`}>
                     {scanResult.category}
                   </div>
+                  
+                  {/* Confidence Score */}
+                  {scanResult.confidence && (
+                    <div className="bg-blue-50 rounded-lg p-3">
+                      <div className="flex items-center justify-between mb-1">
+                        <span className="text-sm font-medium text-blue-800">AI Confidence</span>
+                        <span className="text-sm text-blue-600">
+                          {Math.round(scanResult.confidence * 100)}%
+                        </span>
+                      </div>
+                      <div className="w-full bg-blue-200 rounded-full h-2">
+                        <div 
+                          className="bg-blue-500 h-2 rounded-full transition-all duration-500"
+                          style={{ width: `${scanResult.confidence * 100}%` }}
+                        ></div>
+                      </div>
+                    </div>
+                  )}
+                  
                   <div className="bg-green-100 text-green-800 px-4 py-2 rounded-lg">
                     <span className="font-semibold">+{scanResult.points} points earned!</span>
                   </div>
+                  
                   {scanResult.solution && (
                     <div className="text-left bg-gray-50 border border-gray-200 rounded-lg p-3 text-sm text-gray-700">
-                      <div className="font-semibold mb-1">Suggested handling:</div>
-                      <pre className="whitespace-pre-wrap leading-relaxed">{scanResult.solution}</pre>
+                      <div className="font-semibold mb-1">Quick handling guide:</div>
+                      <p className="whitespace-pre-wrap leading-relaxed">{scanResult.solution}</p>
                     </div>
                   )}
-                  <p className="text-gray-600 text-sm">
-                    {scanResult.category === 'Recyclable' && "Place this item in the recycling bin."}
-                    {scanResult.category === 'Compostable' && "This can go in your compost bin."}
-                    {scanResult.category === 'Special Disposal' && "Take this to a special disposal center."}
-                  </p>
-                  <button
-                    onClick={() => {
-                      setScanResult(null);
-                      setCurrentView('home');
-                    }}
-                    className="w-full bg-gray-500 hover:bg-gray-600 text-white p-3 rounded-lg font-medium transition-colors"
-                  >
-                    Done
-                  </button>
+                  
+                  {/* Detected Labels */}
+                  {scanResult.detectedLabels && scanResult.detectedLabels.length > 0 && (
+                    <div className="text-left bg-purple-50 border border-purple-200 rounded-lg p-3">
+                      <div className="font-semibold mb-2 text-purple-800">AI Detected:</div>
+                      <div className="flex flex-wrap gap-1">
+                        {scanResult.detectedLabels.slice(0, 3).map((label, index) => (
+                          <span
+                            key={index}
+                            className="bg-purple-100 text-purple-700 px-2 py-1 rounded text-xs"
+                          >
+                            {label.description}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                  
+                  <div className="flex space-x-3">
+                    <button
+                      onClick={() => {
+                        setShowWasteDescription(true);
+                      }}
+                      className="flex-1 bg-blue-500 hover:bg-blue-600 text-white p-3 rounded-lg font-medium transition-colors"
+                    >
+                      View Details
+                    </button>
+                    <button
+                      onClick={() => {
+                        setScanResult(null);
+                        setShowWasteDescription(false);
+                        setCurrentView('home');
+                      }}
+                      className="flex-1 bg-gray-500 hover:bg-gray-600 text-white p-3 rounded-lg font-medium transition-colors"
+                    >
+                      Done
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -1222,7 +1564,31 @@ const WasteScannerApp = () => {
           </div>
         )}
       </main>
-       <WasteSegregationChatbot />
+      
+      {/* Waste Description Modal */}
+      <WasteDescriptionCard
+        wasteInfo={scanResult}
+        isVisible={showWasteDescription}
+        onClose={() => setShowWasteDescription(false)}
+      />
+      
+      {/* Notifications */}
+      {notifications.length > 0 && (
+        <div className="fixed top-4 right-4 z-50 space-y-2">
+          {notifications.map((notification) => (
+            <div
+              key={notification.id}
+              className={`px-6 py-3 rounded-lg shadow-lg text-white font-semibold max-w-sm animate-slide-in ${
+                notification.type === 'success' ? 'bg-green-500' : 'bg-red-500'
+              }`}
+            >
+              {notification.message}
+            </div>
+          ))}
+        </div>
+      )}
+      
+      <WasteSegregationChatbot />
     </div>
   );
 };
